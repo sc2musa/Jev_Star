@@ -223,7 +223,8 @@ class RunLog:
         elif event == "sc2_process_started":
             self.phase = "launching"
         warning = event in {"action_discarded", "planner_stale", "request_cancelled", "planner_cancelled",
-                            "decision_discarded", "planner_discarded", "planner_budget_exhausted", "checkpoint_deferred"}
+                            "decision_discarded", "planner_discarded", "planner_budget_exhausted",
+                            "checkpoint_deferred", "sc2_casc_repair_marker"}
         if event == "action" and fields.get("status") == "executor_no_order":
             warning = True
         level = "error" if event.endswith("error") or event == "run_failure" else "warning" if warning else "info"
