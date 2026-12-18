@@ -60,7 +60,8 @@ class HierarchicalProtossBot(JevProtossBot):
 
     async def on_start(self):
         await super().on_start()
-        self.log("planner_start", backend="codex_exec", model=self.planner.client.model,
+        self.log("planner_start", backend=getattr(self.planner.client, "backend", "codex_exec"),
+                 model=self.planner.client.model,
                  interval_game_seconds=self.planner.interval, ttl_game_seconds=self.planner.ttl,
                  max_plan_age_seconds=self.planner.max_age,
                  min_request_interval_wall_seconds=self.planner.min_interval,
@@ -416,7 +417,8 @@ class HierarchicalProtossBot(JevProtossBot):
             return
         self._hybrid_closed = True
         await self.planner.close()
-        self._planner_summary = {"backend": "codex_exec", "model": self.planner.client.model,
+        self._planner_summary = {"backend": getattr(self.planner.client, "backend", "codex_exec"),
+                           "model": self.planner.client.model,
                            "plan_mode": self.plan_mode,
                            "army_command_guard": self._army_command_guard(),
                            "army_command_guard_blocks": dict(self._army_command_guard_blocks),

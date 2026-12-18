@@ -87,10 +87,13 @@ class RunMetrics:
         self.seen_usage = set()
         self.model_names = {}
         self.known_cost = 0.0
+        self.planner_backend = "codex_exec"
         self.game_loop = 0
 
     def observe(self, event):
         kind = event["event"]
+        if kind == "planner_start" and event.get("backend"):
+            self.planner_backend = event["backend"]
         self.events[kind] += 1
         self.game_loop = max(self.game_loop, event.get("game_loop", 0) or 0)
         owner = "astra" if component(kind) == "astra" else "jev"
@@ -135,16 +138,19 @@ class RunMetrics:
         for owner, counts in self.models.items():
             values = {k: counts[k] for k in ("requests", "responses", "errors", "cancelled", "input_tokens",
                       "output_tokens", "cached_input_tokens", "reasoning_output_tokens", "responses_with_usage", "priced_responses")}
+            is_api_planner = owner != "jev" and self.planner_backend == "api"
             values.update(model=self.model_names.get(owner), latency_ms=percentiles(self.latencies[owner]),
                           requests_without_usage=max(0, counts["requests"] - counts["responses_with_usage"]),
                           unpriced_requests=max(0, counts["requests"] - counts["priced_responses"]),
                           known_cost_usd=round(counts["known_cost_usd"], 9) if owner == "jev" else None,
-                          billing="input_token_estimate" if owner == "jev" else "codex_account_not_priced")
+                          billing=("input_token_estimate" if owner == "jev"
+                                   else "api_not_priced" if is_api_planner else "codex_account_not_priced"))
             models[owner] = values
         complete = all(c["requests"] == c["priced_responses"] for c in self.models.values())
+        planner_cost_label = "planner API" if self.planner_backend == "api" else "Codex account"
         return {"models": models, "events": dict(self.events), "known_cost_usd": round(self.known_cost, 9),
                 "cost_complete": complete, "total_cost_usd": round(self.known_cost, 9) if complete else None,
-                "cost_note": "List-price estimate, not an invoice. Missing/cancelled usage and Codex account cost are unknown."}
+                "cost_note": f"List-price estimate, not an invoice. Missing/cancelled usage and {planner_cost_label} cost are unknown."}
 
 
 class EngineStream(io.TextIOBase):

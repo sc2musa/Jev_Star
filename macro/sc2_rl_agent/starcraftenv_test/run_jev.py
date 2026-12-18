@@ -51,19 +51,27 @@ def main():
     parser.add_argument("--sc2-path", type=Path)
     parser.add_argument("--config-file", type=Path, default=repo.parent / "config.md", help="Fallback for api: entry; TYPESAFE_API_KEY takes precedence")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--planner", choices=["none", "codex"], default="none")
+    parser.add_argument("--planner", choices=["none", "codex", "api"], default="none")
     parser.add_argument("--plan-mode", choices=["constrained", "advisory"], default="constrained",
-                        help="constrained applies Astra plan filters; advisory supplies plan context to the selector")
+                        help="constrained applies planner filters; advisory supplies plan context to the selector")
     parser.add_argument("--advisory-posture-hold", type=nonnegative_float, default=20,
                         help="Advisory army-command hold in game seconds; retreat 65 remains available")
-    parser.add_argument("--planner-model", default="gpt-6-astra")
+    parser.add_argument("--planner-model", default=None,
+                        help="Planner model name (default: gpt-6-astra for codex; JEV_PLANNER_MODEL for api)")
+    parser.add_argument("--planner-base-url", default=None,
+                        help="OpenAI-compatible base URL for --planner api (default: JEV_PLANNER_BASE_URL)")
+    parser.add_argument("--planner-max-tokens", type=int, default=None,
+                        help="Max output tokens for --planner api (default: JEV_PLANNER_MAX_OUTPUT or 4096)")
+    parser.add_argument("--planner-response-format", choices=["json_object", "none"], default=None,
+                        help="Response format for --planner api (default: JEV_PLANNER_RESPONSE_FORMAT or json_object)")
     parser.add_argument("--codex-path", type=Path, help="Optional native Codex executable; uses saved Codex login")
-    parser.add_argument("--planner-effort", choices=["low", "medium", "high", "xhigh", "max"], default="medium")
+    parser.add_argument("--planner-effort", choices=["low", "medium", "high", "xhigh", "max"], default="medium",
+                        help="Codex reasoning effort (--planner codex only; use JEV_PLANNER_REASONING_EFFORT for --planner api)")
     parser.add_argument("--planner-interval", type=positive_float, default=60, help="Game seconds between periodic strategic requests")
     parser.add_argument("--planner-execution-window", type=positive_float, default=30, help="Game seconds to execute an accepted plan before ordinary events refresh it")
     parser.add_argument("--planner-min-interval", type=positive_float, default=10, help="Minimum wall seconds between planner requests, including events")
     parser.add_argument("--planner-event-cooldown", type=positive_float, default=30, help="Wall seconds before the same event type can request another update")
-    parser.add_argument("--planner-timeout", type=positive_float, default=60, help="Wall seconds before killing a stalled Codex request")
+    parser.add_argument("--planner-timeout", type=positive_float, default=60, help="Wall seconds before aborting a stalled planner request")
     parser.add_argument("--plan-ttl", type=positive_float, default=180, help="Game seconds a received plan stays valid")
     parser.add_argument("--max-plan-age", type=positive_float, default=60)
     parser.add_argument("--max-planner-requests", type=int, default=80)
@@ -72,12 +80,30 @@ def main():
         parser.error("--max-requests must be positive")
     if args.max_planner_requests < 1:
         parser.error("--max-planner-requests must be positive")
-    if args.plan_mode == "advisory" and args.planner != "codex":
-        parser.error("--plan-mode advisory requires --planner codex")
+    if args.plan_mode == "advisory" and args.planner == "none":
+        parser.error("--plan-mode advisory requires --planner codex or api")
+    api_planner_config = None
+    if args.planner == "api":
+        from .agent.api_planner import resolve_api_config
+        try:
+            api_planner_config = resolve_api_config(
+                base_url=args.planner_base_url,
+                model=args.planner_model,
+                max_output_tokens=args.planner_max_tokens,
+                response_format=args.planner_response_format,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.planner_model = api_planner_config["model"]
+        args.planner_base_url = api_planner_config["url"]
+        args.planner_max_tokens = api_planner_config["max_output_tokens"]
+        args.planner_response_format = api_planner_config["response_format"]
+    elif args.planner_model is None:
+        args.planner_model = "gpt-6-astra"
     key = None
     if args.policy == "random":
         if args.planner != "none" and not args.realtime:
-            parser.error("Astra planning requires realtime to preserve asynchronous planner timing")
+            parser.error("Strategic planning requires realtime to preserve asynchronous planner timing")
         args.policy_seed = args.seed if args.policy_seed is None else args.policy_seed
         args.model = RandomMacroClient.model
         # Legacy placement helpers use Python's global RNG. Keep it independent
@@ -99,24 +125,30 @@ def main():
     output = args.output_dir or repo / "jev_runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)  # Never silently overwrite another run.
+    excluded_settings = {"config_file"}
+    if args.planner != "api":
+        excluded_settings.add("planner_base_url")
     settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
-                if k != "config_file"}
+                if k not in excluded_settings}
+    planner_prefix = "astra" if args.planner == "codex" else "api" if args.planner == "api" else None
     settings.update(player_race="Protoss", output_dir=str(output), macro_contract=VERSION,
                     decision_timebase="wall" if args.realtime else "game", executor_random_seed=args.seed,
-                    configuration=(f"astra_{args.plan_mode}_{args.policy}" if args.planner == "codex" else args.policy),
-                    decision_model_api_calls=args.policy == "jev", planner_model_api_calls=args.planner == "codex",
-                    model_api_calls=args.policy == "jev" or args.planner == "codex")
+                    configuration=(f"{planner_prefix}_{args.plan_mode}_{args.policy}" if planner_prefix else args.policy),
+                    decision_model_api_calls=args.policy == "jev", planner_model_api_calls=args.planner != "none",
+                    model_api_calls=args.policy == "jev" or args.planner != "none")
     if args.policy == "random":
         settings.update(decision_backend="local_uniform_random",
                         executor_random_seed=args.seed, sampling="uniform_over_legal_actions_including_wait")
     source_dir = Path(__file__).resolve().parent
     sources = [source_dir / name for name in (
-        "agent/astra_planner.py", "agent/jev_agent.py", "agent/strategic_policy.py", "agent/macro_contract.py",
-        "env/bot/Protoss_bot.py", "env/bot/jev_protoss_bot.py", "env/bot/hierarchical_protoss_bot.py",
-        "env/bot/macro_execution.py", "env/bot/macro_navigation.py", "run_jev.py", "utils/run_logging.py",
-        "utils/sc2_runtime.py", "utils/action_info.py", "agent/random_macro.py")]
+        "agent/api_planner.py", "agent/astra_planner.py", "agent/jev_agent.py", "agent/strategic_policy.py",
+        "agent/macro_contract.py", "env/bot/Protoss_bot.py", "env/bot/jev_protoss_bot.py",
+        "env/bot/hierarchical_protoss_bot.py", "env/bot/macro_execution.py", "env/bot/macro_navigation.py",
+        "run_jev.py", "utils/run_logging.py", "utils/sc2_runtime.py", "utils/action_info.py",
+        "agent/random_macro.py")]
     atomic_json(output / "source-fingerprints.json", {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources})
-    log = RunLog(output, settings, secrets=(key,), console=sys.stdout)
+    planner_secret = api_planner_config["api_key"] if api_planner_config else None
+    log = RunLog(output, settings, secrets=(key, planner_secret), console=sys.stdout)
     client = planner_client = bot = None
     result_name, status = "interrupted", "interrupted"
     try:
@@ -135,12 +167,27 @@ def main():
                     macro_contract=VERSION)
                 client = (RandomMacroClient(args.policy_seed) if args.policy == "random"
                           else JevClient(key, args.model, args.request_timeout))
-                if args.planner == "codex":
-                    from .agent.astra_planner import CodexPlannerClient
+                if args.planner in ("codex", "api"):
                     from .env.bot.hierarchical_protoss_bot import HierarchicalProtossBot
-                    planner_client = CodexPlannerClient(output, args.codex_path, args.planner_model,
-                                                       args.planner_timeout, args.planner_effort,
-                                                       plan_mode=args.plan_mode)
+                    if args.planner == "codex":
+                        from .agent.astra_planner import CodexPlannerClient
+                        planner_client = CodexPlannerClient(output, args.codex_path, args.planner_model,
+                                                            args.planner_timeout, args.planner_effort,
+                                                            plan_mode=args.plan_mode)
+                    else:
+                        from .agent.api_planner import ApiPlannerClient
+                        planner_client = ApiPlannerClient(
+                            output,
+                            base_url=api_planner_config["url"],
+                            api_key=api_planner_config["api_key"],
+                            model=api_planner_config["model"],
+                            timeout=args.planner_timeout,
+                            plan_mode=args.plan_mode,
+                            max_output_tokens=api_planner_config["max_output_tokens"],
+                            response_format=api_planner_config["response_format"],
+                            reasoning_effort=api_planner_config["reasoning_effort"],
+                            thinking=api_planner_config["thinking"],
+                        )
                     bot = HierarchicalProtossBot(client, output, args.decision_interval, args.max_decision_age,
                                                  args.max_requests, planner_client=planner_client, run_log=log,
                                                  planner_interval=args.planner_interval, plan_ttl=args.plan_ttl,
